@@ -28,6 +28,9 @@ type SidebarMode = 'explore' | 'create'
 
 const SENSOR_OPTIONS = ['OPTICAL', 'SAR', 'INFRARED'] as const
 
+type SensorFilter = 'ALL' | typeof SENSOR_OPTIONS[number]
+const FILTER_OPTIONS: readonly SensorFilter[] = ['ALL', ...SENSOR_OPTIONS]
+
 const SENSOR_COLORS: Record<string, string> = {
   OPTICAL: '#2563eb',
   SAR: '#d97706',
@@ -76,6 +79,177 @@ const error = ref<string | null>(null)
 
 const assets = ref<SpatialAsset[]>([])
 const selectedAssetId = ref<string | null>(null)
+const selectedSensor = ref<SensorFilter>('ALL')
+const maxCloudCover = ref(100)
+
+const isBboxActive = ref(false)
+const isSearchingArea = ref(false)
+const toastMessage = ref<string | null>(null)
+let toastTimer: number | null = null
+let bboxRect: L.Rectangle | null = null
+
+const filteredAssets = computed(() => {
+  return assets.value.filter(asset => {
+    const matchSensor =
+      selectedSensor.value === 'ALL' || 
+      asset.sensorType.toUpperCase() === selectedSensor.value
+    
+    const matchesCloud = 
+      maxCloudCover.value >= 100 || 
+      (typeof asset.cloudCoverPercentage === 'number' && 
+      asset.cloudCoverPercentage <= maxCloudCover.value)
+
+    return matchSensor && matchesCloud
+  })
+})
+
+const isFiltered = computed(
+  () => selectedSensor.value !== 'ALL' || maxCloudCover.value < 100
+)
+
+const kpiStats = computed(() => {
+  const list = filteredAssets.value
+  const cloudValues = list
+    .map((a) => a.cloudCoverPercentage)
+    .filter((v): v is number => typeof v === 'number')
+
+  const avgCloud = 
+    cloudValues.length > 0 
+    ? cloudValues.reduce((sum, v) => sum + v, 0) / cloudValues.length 
+    : null
+
+  const counts: Record<(typeof SENSOR_OPTIONS)[number], number> = {
+    OPTICAL: 0,
+    SAR: 0,
+    INFRARED: 0,
+  }
+
+  list.forEach((a) => {
+    const key = a.sensorType.toUpperCase()
+    if (key === 'OPTICAL' || key === 'SAR' || key === 'INFRARED') {
+      counts[key]++
+    }
+  })
+
+  return {
+    total: list.length,
+    avgCloud,
+    counts,
+  }
+})
+
+function resetFilters() {
+  selectedSensor.value = 'ALL'
+  maxCloudCover.value = 100
+}
+
+function showToast(message: string) {
+  toastMessage.value = message
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer)
+  }
+  toastTimer = window.setTimeout(() => {
+    toastMessage.value = null
+    toastTimer = null
+  }, 3500)
+}
+
+function clearBboxRect() {
+  if (bboxRect && map) {
+    map.removeLayer(bboxRect)
+    bboxRect = null
+  }
+}
+
+async function fetchAssetsInBounds(
+  minLat: number,
+  maxLat: number,
+  minLon: number,
+  maxLon: number
+): Promise<SpatialAsset[]> {
+  const params = new URLSearchParams({
+    minLat: minLat.toFixed(6),
+    maxLat: maxLat.toFixed(6),
+    minLon: minLon.toFixed(6),
+    maxLon: maxLon.toFixed(6)
+  })
+  const response = await fetch(`${API_URL}/bbox?${params.toString()}`)
+  if (!response.ok) {
+    throw new Error(`Spatial query failed: ${response.status} ${response.statusText}`)
+  }
+  return response.json()
+}
+
+async function searchVisibleArea() {
+  if (!map) return
+  
+  isSearchingArea.value = true
+  error.value = null
+
+  //Exclude the open sidebar width so the query matches the unobstructed map viewport
+  const leftOffset = isPanelOpen.value ? 360 : 0
+  const size = map.getSize()
+  const northWest = map.containerPointToLatLng(L.point(leftOffset, 0))
+  const southEast = map.containerPointToLatLng(L.point(size.x, size.y))
+
+  const minLat = Math.max(-90, southEast.lat)
+  const maxLat = Math.min(90, northWest.lat)
+  const minLon = Math.max(-180, northWest.lng)
+  const maxLon = Math.min(180, southEast.lng)
+
+  try {
+    const areaAssets = await fetchAssetsInBounds(minLat, maxLat, minLon, maxLon)
+    assets.value = areaAssets
+    isBboxActive.value = true
+
+    clearBboxRect()
+    bboxRect = L.rectangle(
+      [
+        [minLat, minLon], 
+        [maxLat, maxLon]
+      ], 
+      {
+        color: '#2563eb',
+        weight: 2,
+        dashArray: '6 4',
+        fillColor: '#2563eb',
+        fillOpacity: 0.05,
+        interactive: false,
+      },
+    ).addTo(map)
+
+    showToast(
+      `Found ${areaAssets.length} ${areaAssets.length === 1 ? 'asset' : 'assets'} in selected area`
+    )
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : 'Unknown error searching area'
+  } finally {
+    isSearchingArea.value = false
+  }
+}
+
+async function resetViewAndFilters() {
+  resetFilters()
+  clearSelection()
+  clearBboxRect()
+
+  if (isBboxActive.value) {
+    isBboxActive.value = false
+    isLoading.value = true
+    error.value = null
+    try {
+      assets.value = await fetchAssets()
+    } catch (err) {
+      error.value = err instanceof Error ? err.message : 'Unknown error fetching assets'
+    } finally {
+      isLoading.value = false
+    }
+  }
+
+  if (map) {
+    map.flyTo(US_CENTER, DEFAULT_ZOOM, { duration: 0.6 })
+  }
+}
 
 const isPanelOpen = ref(true)
 const sidebarMode = ref<SidebarMode>('explore')
@@ -185,7 +359,7 @@ function renderMarkers() {
   markerLayer.clearLayers()
   markerMap.clear()
 
-  assets.value.forEach((asset) => {
+  filteredAssets.value.forEach((asset) => {
     const isSelected = asset.assetId === selectedAssetId.value
     const marker = L.circleMarker([asset.latitude, asset.longitude], {
       radius: isSelected ? 10 : 7,
@@ -256,7 +430,9 @@ async function handleSubmit() {
     Object.assign(form, createEmptyForm())
     clearDraftMarker()
     submitSuccess.value = true
+    resetFilters()
     selectAsset(created, true)
+    showToast(`Registered ${created.assetId}`)
   } catch (err) {
     submitError.value = err instanceof Error ? err.message : 'Unknown error creating asset'
   } finally {
@@ -264,7 +440,10 @@ async function handleSubmit() {
   }
 }
 
-watch(assets, () => {
+watch(filteredAssets, (visible) => {
+  if (selectedAssetId.value && !visible.some((a) => a.assetId === selectedAssetId.value)) {
+    selectedAssetId.value = null
+  }
   renderMarkers()
 })
 
@@ -327,7 +506,7 @@ onMounted(async () => {
             :class="{ 'active': sidebarMode === 'explore' }"
             @click="setMode('explore')"
           >
-            Explore ({{ assets.length }})
+            Explore ({{ filteredAssets.length }})
           </button>
           <button 
             type="button" 
@@ -343,6 +522,40 @@ onMounted(async () => {
       <div class="sidebar-body">
         <!-- EXPLORE MODE -->
         <div v-if="sidebarMode === 'explore'" class="explore-layout">
+          <section class="filter-bar" aria-label="Asset filters">
+            <div class="filter-chips">
+              <button 
+                v-for="option in FILTER_OPTIONS"
+                :key="option"
+                type="button" 
+                class="filter-chip"
+                :class="{ 'active': selectedSensor === option }"
+                @click="selectedSensor = option"
+              >
+                <span
+                  v-if="option !== 'ALL'"
+                  class="chip-dot"
+                  :style="{backgroundColor: getSensorColor(option) }"
+                ></span>
+                {{ option }}
+              </button>
+            </div>
+
+            <label class="cloud-slider">
+              <div class="slider-header">
+                <span>Max Cloud Cover</span>
+                <span class="mono">{{ maxCloudCover }}%</span>
+              </div>
+              <input 
+                v-model.number="maxCloudCover"
+                type="range" 
+                min="0" 
+                max="100" 
+                step="5"
+              />
+            </label>
+          </section>
+
           <section v-if="selectedAsset" class="detail-card">
             <div class="detail-header">
               <div>
@@ -411,11 +624,33 @@ onMounted(async () => {
 
           <section class="asset-list-section">
             <p class = "section-caption">
-              {{ selectedAsset ? 'All Registered Assets' : 'Select a marker or asset below to inspect' }}
+              <template v-if="isBboxActive">
+                Area query: {{ filteredAssets.length }} of {{ assets.length }} in bounds
+              </template>
+              <template v-else-if="isFiltered">
+                Showing {{ filteredAssets.length }} of {{ assets.length }} assets
+              </template>
+              <template v-else>
+                {{ selectedAsset ? 'All Registered Assets' : 'Select a marker or asset below to inspect' }}
+              </template>
             </p>
-            <ul class="asset-list">
+
+            <div v-if="filteredAssets.length === 0" class="empty-state">
+              <p>
+                {{
+                  isBboxActive 
+                    ? 'No assets found in this map area with the current filters.' 
+                    : 'No assets match your current filters.'
+                }}
+              </p>
+              <button type="button" class="reset-inline-btn" @click="resetViewAndFilters">
+                {{ isBboxActive ? 'Reset View and Filters' : 'Reset Filters' }}
+              </button>
+            </div>
+
+            <ul v-else class="asset-list">
               <li
-                v-for="asset in assets"
+                v-for="asset in filteredAssets"
                 :key="asset.assetId"
                 :ref="(el) => setAssetItemRef(asset.assetId, el)"
                 class = "asset-item"
@@ -531,6 +766,56 @@ onMounted(async () => {
     <section class="map-area">
       <div v-if="isLoading" class="status status--loading">Loading assets&hellip;</div>
       <div v-if="error" class="status status--error">{{ error }}</div>
+
+      <div class="map-hud" :class="{ 'map-hud--shifted': isPanelOpen }">
+        <div class="kpi-bar" aria-label="Visible asset metrics">
+          <div class="kpi-card">
+            <span class="kpi-label">Visible</span>
+            <span class="kpi-value mono">{{ kpiStats.total }}</span>
+          </div>
+
+          <div class="kpi-divider"></div>
+
+          <div class="kpi-card">
+            <span class="kpi-label">Avg Cloud</span>
+            <span class="kpi-value mono">
+              {{ kpiStats.avgCloud !== null ? `${kpiStats.avgCloud.toFixed(1)}%` : '-' }}
+            </span>
+          </div>
+
+          <div class="kpi-divider"></div>
+
+          <div class="kpi-breakdown">
+            <span v-for="sensor in SENSOR_OPTIONS" :key="sensor" class="kpi-sensor">
+              <span class="legend-dot" :style="{ backgroundColor: getSensorColor(sensor) }"></span>
+              <span class="kpi-sensor-name">{{ sensor.slice(0, 3) }}</span>
+              <span class="mono">{{ kpiStats.counts[sensor] }}</span>
+            </span>
+          </div>
+        </div>
+
+        <div class="map-actions" aria-label="Spatial query controls">
+          <button 
+            type="button" 
+            class="hud-btn hud-btn--primary"
+            :class="{ 'hud-btn--active': isBboxActive }"
+            :disabled="isSearchingArea || isLoading"
+            @click="searchVisibleArea"
+          >
+            {{ isSearchingArea ? 'Searching…' : isBboxActive ? 'Update Area' : 'Search This Area' }}
+          </button>
+
+          <button 
+            type="button" 
+            class="hud-btn"
+            :disabled="isLoading || isSearchingArea"
+            @click="resetViewAndFilters"
+          >
+            Reset View
+          </button>
+        </div>
+      </div>
+
       <div ref="mapContainer" class="map"></div>
 
       <div class="map-legend" aria-label="Sensor type legend">
@@ -542,6 +827,10 @@ onMounted(async () => {
           ></span>
           <span>{{ sensor }}</span>
         </div>
+      </div>
+
+      <div v-if="toastMessage" class="toast" role="status" aria-live="polite">
+        {{ toastMessage }}
       </div>
     </section>
   </main>
@@ -957,7 +1246,7 @@ onMounted(async () => {
 
 .status {
   position: absolute;
-  top: 1rem;
+  top: 5.25rem;
   left: 50%;
   transform: translateX(-50%);
   z-index: 1000;
@@ -1013,5 +1302,247 @@ onMounted(async () => {
   border: 1.5px solid #ffffff;
   box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.18);
 }
-</style>
 
+.filter-bar {
+  flex-shrink: 0;
+  padding: 0.85rem 1.25rem;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem 0.55rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.filter-chip:hover {
+  border-color: #94a3b8;
+  background: #f1f5f9;
+}
+
+.filter-chip.active {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+.chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.cloud-slider {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.slider-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #475569;
+}
+
+.cloud-slider input[type='range'] {
+  width: 100%;
+  accent-color: #2563eb;
+  cursor: pointer;
+}
+
+/* Empty State */
+.empty-state {
+  padding: 1.5rem 1rem;
+  text-align: center;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+  color: #475569;
+  font-size: 0.84rem;
+}
+
+.empty-state p {
+  margin: 0 0 0.75rem;
+}
+
+.reset-inline-btn {
+  padding: 0.4rem 0.85rem;
+  border: none;
+  border-radius: 6px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.reset-inline-btn:hover {
+  background: #1d4ed8;
+}
+
+/* Floating Map HUD (KPI Bar + Spatial Actions) */
+.map-hud {
+  position: absolute;
+  top: 1rem;
+  left: 1rem;
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  max-width: calc(100vw - 5.5rem);
+  transition: left 0.35s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.map-hud--shifted {
+  left: 376px;
+  max-width: calc(100vw - 376px - 4.5rem);
+}
+
+.kpi-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.85rem;
+  padding: 0.55rem 0.95rem;
+  background: rgba(255, 255, 255, 0.95);
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  box-shadow: 0 2px 12px rgba(15, 23, 42, 0.14);
+  color: #0f172a;
+}
+
+.map-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.hud-btn {
+  padding: 0.55rem 0.85rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.96);
+  color: #1e293b;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.12);
+  transition: all 0.15s ease;
+}
+.hud-btn:hover:not(:disabled) {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+
+.hud-btn--primary {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+.hud-btn--primary:hover:not(:disabled) {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+}
+
+.hud-btn--active {
+  background: #2563eb;
+  border-color: #2563eb;
+}
+
+.hud-btn--active:hover:not(:disabled) {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+}
+
+.hud-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Toast Feeback */
+.toast {
+  position: absolute;
+  bottom: 1.5rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1000;
+  padding: 0.55rem 1.05rem;
+  border-radius: 999px;
+  background: #0f172a;
+  color: #f8fafc;
+  font-size: 0.82rem;
+  font-weight: 600;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.25);
+  pointer-events: none;
+}
+
+.kpi-card {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+
+.kpi-label {
+  font-size: 0.66rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #64748b;
+}
+
+.kpi-value {
+  font-size: 1rem;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.kpi-divider {
+  width: 1px;
+  height: 26px;
+  background: #e2e8f0;
+}
+
+.kpi-breakdown {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.kpi-sensor {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.kpi-sensor-name {
+  color: #475569;
+  font-size: 0.72rem;
+}
+</style>
